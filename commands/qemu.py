@@ -25,6 +25,9 @@ class QemuCommonArgParser:
         self.quantum_command = ''
         # -quantum sub-options of the parallel mode; quantum_args() can append stats= to them.
         self.parallel_quantum_opts = f'size={self.simulation_context.quantum_size},check_period={int(self.simulation_context.quantum_size * check_period_quantum_coeff)}'
+        # N:M time multiplexing: time slice of the vCPUs sharing a host thread (0 = the quantum size, fw-qemu's default).
+        if self.simulation_context.time_slice:
+            self.parallel_quantum_opts += f',slice={self.simulation_context.time_slice}'
         # TODO check why 53 : checked this is a check done to see whether or not we need to do checkpointing, with the assumption being it will usually be way less than the sampling interval
         if self.simulation_context.is_parallel:
             self.quantum_command = f'   -quantum {self.parallel_quantum_opts} '

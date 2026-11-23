@@ -78,9 +78,15 @@ class ExperimentContextTyper(TyperDataClassMeta):
             help="Sequential warming: run all vCPUs in round-robin on one host thread, each for one quantum per round, "
                  "with the same timing model as --parallel (-quantum ...,rr=on). Requires --no-parallel, which otherwise uses -icount."
         )] = False,
+        time_slice_ns: Annotated[int, typer.Option(
+            help="Time slice of the N:M scheduler in nanoseconds (-quantum slice=): vCPUs sharing a host_core_idx in "
+                 "core_info.csv run in turns of this length inside each quantum. 0 (default) = the quantum size, one turn "
+                 "per quantum. At most --quantum-size-ns, and at most 64 slices per quantum. Parallel mode only."
+        )] = 0,
     ):
         reject_removed_folder_options(mounting_folder, image_folder)
         print("quantum_size_ns:", quantum_size_ns)
+        print("time_slice_ns:", time_slice_ns or quantum_size_ns)
         if unique:
             print("Unique experiment is deprecated, will skip adding timestamp.")
             unique = False
@@ -107,5 +113,6 @@ class ExperimentContextTyper(TyperDataClassMeta):
             machine_freq_ghz=machine_freq_ghz,
             prebuilt_workload=prebuilt_workload,
             is_sequential=sequential,
+            time_slice=time_slice_ns,
         )
         return experiment_context

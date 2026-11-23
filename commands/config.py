@@ -107,6 +107,7 @@ class SimulationContext(BaseModel):
     is_parallel: bool = Field(default=True, description="whether the simulation is parallel or not")
     is_sequential: bool = Field(default=False, description="with is_parallel off, run all vCPUs on one host thread with the quantum timing model (-quantum rr=on) instead of -icount")
     check_period_quantum_coeff: float = Field(default=53.0, description="Coefficient to determine the check period based on quantum size")
+    time_slice: int = Field(default=0, description="time slice of the N:M scheduler in nanoseconds (-quantum slice=); 0 = the quantum size")
     use_cd_rom: bool = Field(default=False, description="Whether to use a CD-ROM for initial setup.")
     machine_freq_ghz: float = Field(default=2.0, description="Frequency of the simulated cores in GHz, converts IPC to instructions per ns")
 
@@ -130,10 +131,17 @@ def create_simulation_context(
     use_cd_rom: bool=False,
     machine_freq_ghz: float=2.0,
     is_sequential: bool=False,
+    time_slice: int=0,
 ) -> SimulationContext:
     l2_way = 16
     if is_parallel and is_sequential:
         raise ValueError("--sequential runs all vCPUs on one host thread: use it with --no-parallel.")
+    if time_slice:
+        if not is_parallel:
+            raise ValueError("--time-slice-ns needs --parallel: --sequential runs every vCPU for a whole quantum, and -icount has no time slice.")
+        min_slice = -(-quantum_size // 64)  # ceil: at most 64 slices per quantum, as fw-qemu checks
+        if not min_slice <= time_slice <= quantum_size:
+            raise ValueError(f"--time-slice-ns {time_slice}: use a value between {min_slice} and --quantum-size-ns {quantum_size} (at most 64 slices per quantum).")
     if core_count not in MEMORY_CONTROLLER_POSITIONS:
         raise ValueError(f"Unsupported core count {core_count}. Supported: {', '.join(map(str, MEMORY_CONTROLLER_POSITIONS))}.")
     memory_controller_positions = MEMORY_CONTROLLER_POSITIONS[core_count]
@@ -155,6 +163,7 @@ def create_simulation_context(
         is_parallel=is_parallel,
         is_sequential=is_sequential,
         check_period_quantum_coeff=check_period_quantum_coeff,
+        time_slice=time_slice,
         use_cd_rom=use_cd_rom,
         machine_freq_ghz=machine_freq_ghz,
     )
@@ -447,6 +456,7 @@ def create_experiment_context(
     machine_freq_ghz: float = 2.0,
     prebuilt_workload: str = "",
     is_sequential: bool = False,
+    time_slice: int = 0,
 ) -> ExperimentContext:
     # TODO check this to make sure it doesn't have edge cases
     working_folder = os.path.abspath(working_folder)
@@ -495,6 +505,7 @@ def create_experiment_context(
         use_cd_rom=use_cd_rom,
         machine_freq_ghz=machine_freq_ghz,
         is_sequential=is_sequential,
+        time_slice=time_slice,
     )
 
     workload = create_workload(
