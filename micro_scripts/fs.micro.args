@@ -1,4 +1,4 @@
---working-folder /home/cs471-hmp/work
+--working-folder /home/cs471-hmp/work-fs
 --experiment-name fs-micro
 --image-name fs-micro.qcow2
 --use-image-directly
