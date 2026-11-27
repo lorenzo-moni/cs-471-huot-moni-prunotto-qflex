@@ -6,6 +6,7 @@
  *   layout 1: one 64 B line per bin       -> padded, no sharing
  *
  * Usage: fs <0=shared|1=padded> <cpu> <cpu> ...
+ * With --double-cores, only vCPUs 0-3 are simulated by WormCache: pin the threads there.
  * Build: gcc -O2 -static -pthread -o fs fs.c
  */
 #define _GNU_SOURCE
@@ -13,6 +14,7 @@
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #define MAXT 8
 struct padded_bin { volatile long v; char pad[64 - sizeof(long)]; };
@@ -39,8 +41,9 @@ static void *worker(void *p) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 3 || argc - 2 > MAXT) { 
-        fprintf(stderr, "usage: %s <0|1> <cpu>...\n", argv[0]); return 1; 
+    if (argc < 3 || argc - 2 > MAXT || (strcmp(argv[1], "0") && strcmp(argv[1], "1"))) {
+        fprintf(stderr, "usage: %s <0=shared|1=padded> <cpu>...  (use vCPUs 0-3: 4-7 are not simulated)\n", argv[0]);
+        return 1;
     }
 
     int padded = atoi(argv[1]), n = argc - 2;
