@@ -1,8 +1,16 @@
 #!/usr/bin/env python3
 """
 Run the functional warming of an experiment (./qflex fw) in the qflex container while perf, on the host,
-measures the host cores the vCPUs are pinned to: perf stat -C <cores> -A -I <interval> from the start of QEMU to
-the end of fw. If perf stat exits early (unknown event, no permissions, ...), QEMU is stopped right away.
+measures the host cores the vCPUs are pinned to. Every run uses one mode:
+
+  stat  perf stat -C <cores> -A -I <interval> from the start of QEMU to the end of fw (default).
+  c2c   perf c2c record -C <cores> from the warming start to the end of fw. With --c2c-to-checkpoint it ends
+        at that checkpoint and QEMU is stopped: the run stays incomplete, so use a copy of the experiment made
+        for it. c2c samples: it shows which cache lines and functions the cores contend for; the HITM counts per
+        instruction come from the stat mode. perf is started before QEMU, with the sampling off: QEMU runs as
+        root, so the host user cannot read its memory map later, and perf c2c drops the samples without one.
+
+If perf exits early (unknown event, no permissions, ...), QEMU is stopped right away.
 
 The host cores are the host_core_idx column of <experiment>/run/core_info.csv, the file fw-qemu reads.
 
@@ -18,6 +26,8 @@ experiment folder is created by root in the container, so the host user cannot w
   run_info.txt        configuration and the events of the run
   run_fw_perf.log     output of this script
   fw.log, fw.args     output and arguments of ./qflex fw
+
+  --mode stat:
   perf_stat.csv       raw perf stats
   perf_stat.err       stderr of perf stat
   perf_totals.csv     sum per core and event, over the whole run and from the warming start
@@ -25,6 +35,13 @@ experiment folder is created by root in the container, so the host user cannot w
                       per host core (the vCPUs pinned to it in core_info.csv) and over all of them
   perf_per_ksi_groups.csv  mean and std of per_ksi_from_warm_start of each event over the server
                       cores (model_type ipc-model in core_info.csv) and over the client cores (constant)
+
+  --mode c2c:
+  c2c.data            raw samples (perf c2c report -i c2c.data to explore them)
+  c2c_record.log      output of perf c2c record
+  c2c_report.txt      perf c2c report --stdio: totals (with the Local and Remote HITM), contended cache lines and
+                      the functions that access them
+  c2c_report.err      stderr of perf c2c report
 
 The warming start is when run/statistics.csv first has a block with simulated instructions: before it, QEMU is
 loading init_warmed. The totals "from warming start" drop the intervals before it. It is seen with a delay of at
@@ -38,16 +55,26 @@ import glob
 import hashlib
 import io
 import os
+import select
 import shlex
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from typing import Dict, List, NoReturn, Optional, Tuple
 
 import pandas as pd
+
+# Lines modified in another core of the same socket, Haswell-EP. xsnp_hitm counts only some of the loads that get one;
+# these also count the stores and the loads that wait for a line already on its way. all_hitm includes the prefetches.
+# A core counts at most two of them at a time, hence the two groups.
+OFFCORE_HITM = "cpu/event=0xb7,umask=0x1,offcore_rsp={rsp},name={name}/"
+READ_HITM = OFFCORE_HITM.format(rsp="0x10003c0001", name="read_hitm")
+WRITE_HITM = OFFCORE_HITM.format(rsp="0x10003c0002", name="write_hitm")
+ALL_HITM = OFFCORE_HITM.format(rsp="0x10003c07f7", name="all_hitm")
 
 DEFAULT_EVENTS = (
     "{cycles,instructions,ref-cycles},"
@@ -57,6 +84,8 @@ DEFAULT_EVENTS = (
     "{longest_lat_cache.reference,longest_lat_cache.miss},"
     "{mem_load_uops_l3_hit_retired.xsnp_hitm,mem_load_uops_l3_hit_retired.xsnp_hit},"
     "{mem_load_uops_l3_miss_retired.remote_hitm,mem_load_uops_l3_miss_retired.remote_dram},"
+    f"{{{READ_HITM},{WRITE_HITM}}},"
+    f"{{{ALL_HITM}}},"
     "{dTLB-load-misses,iTLB-load-misses},"
     "context-switches,cpu-migrations"
 )
@@ -76,10 +105,16 @@ PERF_STAT_COLUMNS = [
 
 
 QEMU_BINARY = "qemu-system-aarch64"
-QEMU_COMM = QEMU_BINARY[:15]  # the kernel truncates process names to 15 characters
 
 DEFAULT_SAMPLE_SIZE = 30
 DEFAULT_INTERVAL_MS = 10000
+
+DEFAULT_C2C_FREQ = 100
+
+# perf record stopped with SIGINT ends by that signal (or exits with 0, or 130 through a shell).
+C2C_OK_RC = (0, -signal.SIGINT, 128 + signal.SIGINT)
+C2C_CONTROL_TIMEOUT_S = 60  # answer of perf to a command
+C2C_MIN_ACCEPTED = 0.01  # below this fraction of accepted samples the report is useless
 
 POLL_S = 5  # period of the monitoring loop
 QEMU_START_TIMEOUT_S = 900  # from ./qflex fw to QEMU
@@ -263,6 +298,17 @@ def md5(path: str) -> str:
     return h.hexdigest()
 
 
+def count_checkpoints(run_dir: str, not_before: float = 0.0) -> int:
+    """Checkpoints in run/ written at or after not_before (epoch)."""
+    n = 0
+    for path in glob.glob(os.path.join(run_dir, "snapshot_*.bxdb-meta")):
+        try:
+            n += os.stat(path).st_mtime >= not_before
+        except OSError:
+            continue
+    return n
+
+
 class RunInfo:
     """run_info.txt: key=value lines for the configuration, '<event>: <clocks> key=value...' for the events."""
 
@@ -329,8 +375,89 @@ class Statistics:
         return {"stats_ts": blocks[-1][0], "stats_instructions": blocks[-1][1]}
 
 
-class StatProfiler:
+class Profiler:
+    """perf on the host cores during the run: what the modes have in common."""
+
+    name = ""  # prefix of the events in run_info.txt
+    stop_timeout_s = 60
+
+    def __init__(self, cores: str, out: str, log: str, info: RunInfo):
+        self.cores = cores
+        self.out = out
+        self.log = os.path.join(out, log)  # stdout and stderr of perf
+        self.info = info
+        self.proc: Optional[subprocess.Popen] = None
+        self.t0: Optional[float] = None
+        self.stopped = False
+        # Nothing left to measure: monitor() returns and QEMU is stopped.
+        self.finished = False
+
+    def command(self) -> List[str]:
+        raise NotImplementedError
+
+    def check(self) -> None:
+        """Called before fw is launched: dies if perf cannot work."""
+
+    def prepare(self) -> None:
+        """Called just before fw is launched."""
+
+    def start(self) -> None:
+        """Called when QEMU has started."""
+
+    def on_warm_start(self, now: float) -> None:
+        """Called by monitor() when the warming start is seen."""
+
+    def launch(self, **fields: object) -> None:
+        cmd = self.command()
+        self.info.write("perf_cmd", shlex.join(cmd))
+        with open(self.log, "w") as log:
+            self.t0 = time.monotonic()
+            # Own session: a Ctrl+C in the terminal reaches only this script, which stops perf after QEMU.
+            self.proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=log,
+                start_new_session=True,
+            )
+        self.info.event(f"{self.name}_start", pid=self.proc.pid, **fields)
+
+    def poll(self, now: float) -> Optional[str]:
+        """
+        Called by monitor() every POLL_S. Returns the reason to stop the run, None to go on: perf that exits on its
+        own (bad event, no permissions, ...) is one.
+        """
+        if self.proc is None or self.proc.poll() is None:
+            return None
+        rc = self.proc.returncode
+        self.info.event("stopped", reason=f"{self.name}_exited", rc=rc)
+        return f"{self.name.replace('_', ' ')} exited with {rc}, see {self.log}"
+
+    def stop(self) -> None:
+        if self.proc is None or self.stopped:
+            return
+        self.stopped = True
+        if self.proc.poll() is None:
+            self.proc.send_signal(signal.SIGINT)
+            try:
+                self.proc.wait(timeout=self.stop_timeout_s)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        self.info.event(f"{self.name}_stop", rc=self.proc.returncode)
+
+    def problem(self) -> Optional[str]:
+        """After stop(): why the data of the run is not valid, None if it is."""
+        return None
+
+    def summarize(self) -> None:
+        raise NotImplementedError
+
+
+class StatProfiler(Profiler):
     """perf stat over the whole run, per host core and interval."""
+
+    name = "perf_stat"
 
     def __init__(
         self,
@@ -341,24 +468,18 @@ class StatProfiler:
         run_dir: str,
         info: RunInfo,
     ):
-        self.cores = cores
+        super().__init__(cores, out, "perf_stat.err", info)
         self.events = events
         self.interval_ms = interval_ms
-        self.out = out
         self.run_dir = run_dir
         self.csv = os.path.join(out, "perf_stat.csv")
-        self.err = os.path.join(out, "perf_stat.err")
         self.totals = os.path.join(out, "perf_totals.csv")
-        self.info = info
-        self.proc: Optional[subprocess.Popen] = None
-        self.t0: Optional[float] = None
         self.warm_offset: Optional[float] = (
             None  # seconds from the start of perf to the warming start
         )
-        self.stopped = False
 
-    def start(self) -> None:
-        cmd = [
+    def command(self) -> List[str]:
+        return [
             "perf",
             "stat",
             "-C",
@@ -372,40 +493,14 @@ class StatProfiler:
             "-e",
             self.events,
         ]
-        self.info.write("perf_cmd", shlex.join(cmd))
-        with open(self.err, "w") as err:
-            self.t0 = time.monotonic()
-            # Own session: a Ctrl+C in the terminal reaches only this script, which stops perf after QEMU.
-            self.proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=err,
-                stderr=err,
-                start_new_session=True,
-            )
-        self.info.event("perf_stat_start", pid=self.proc.pid)
+
+    def start(self) -> None:
+        self.launch()
 
     def on_warm_start(self, now: float) -> None:
         if self.t0 is not None:
             self.warm_offset = now - self.t0
             self.info.write("perf_stat_warm_offset_s", f"{self.warm_offset:.3f}")
-
-    def alive(self) -> bool:
-        """False once perf stat has exited on its own (bad event, no permissions, ...)."""
-        return self.proc is None or self.proc.poll() is None
-
-    def stop(self) -> None:
-        if self.proc is None or self.stopped:
-            return
-        self.stopped = True
-        if self.proc.poll() is None:
-            self.proc.send_signal(signal.SIGINT)
-            try:
-                self.proc.wait(timeout=60)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-                self.proc.wait()
-        self.info.event("perf_stat_stop", rc=self.proc.returncode)
 
     def summarize(self) -> None:
         if not os.path.isfile(self.csv):
@@ -413,6 +508,193 @@ class StatProfiler:
             return
         summarize_stat(self.csv, self.warm_offset, self.interval_ms / 1000, self.totals)
         summarize_per_ksi(self.out, self.run_dir)
+
+
+class C2cProfiler(Profiler):
+    """
+    perf c2c record from checkpoint `first` of the run (0: the warming start) to checkpoint `last` (None: the end
+    of fw).
+    """
+
+    name = "perf_c2c"
+    stop_timeout_s = 600  # perf reads all its data again when it stops
+
+    def __init__(
+        self,
+        cores: str,
+        first: int,
+        last: Optional[int],
+        freq: int,
+        out: str,
+        run_dir: str,
+        stats: Statistics,
+        info: RunInfo,
+    ):
+        super().__init__(cores, out, "c2c_record.log", info)
+        self.first = first
+        self.last = last
+        self.freq = freq
+        self.run_dir = run_dir
+        self.stats = stats
+        self.data = os.path.join(out, "c2c.data")
+        self.report = os.path.join(out, "c2c_report.txt")
+        self.report_err = os.path.join(out, "c2c_report.err")
+        self.ctl = os.path.join(out, "c2c_ctl.fifo")
+        self.ack = os.path.join(out, "c2c_ack.fifo")
+        self.ctl_fd: Optional[int] = None
+        self.ack_fd: Optional[int] = None
+        self.warm = False
+        self.enabled = False  # perf is sampling
+        self.rejected: Optional[str] = None
+
+    def record_command(self, data: str) -> List[str]:
+        # -F, -C and -o are options of perf record: perf c2c record passes them on.
+        return [
+            "perf",
+            "c2c",
+            "record",
+            "-F",
+            str(self.freq),
+            "-C",
+            self.cores,
+            "-o",
+            data,
+        ]
+
+    def command(self) -> List[str]:
+        # Sampling off until the "enable" command. The memory maps of the new processes are recorded anyway.
+        return self.record_command(self.data) + [
+            "--delay=-1",
+            f"--control=fifo:{self.ctl},{self.ack}",
+        ]
+
+    def check(self) -> None:
+        """Records 1 s, to see at once if perf c2c works on these cores."""
+        with tempfile.TemporaryDirectory() as tmp:
+            cmd = self.record_command(os.path.join(tmp, "test.data"))
+            r = run(cmd + ["--", "sleep", "1"], timeout=120)
+        if r.returncode != 0:
+            die(
+                f"perf c2c record does not work on cores {self.cores} (without sudo, -C needs "
+                f"/proc/sys/kernel/perf_event_paranoid <= 0):\n{r.stdout.strip()}"
+            )
+
+    def control(self, command: str) -> Optional[str]:
+        """Sends a command to perf and waits for its answer. Returns what went wrong, None if nothing did."""
+        assert self.proc is not None and self.ctl_fd is not None
+        os.write(self.ctl_fd, f"{command}\n".encode())
+        deadline = time.monotonic() + C2C_CONTROL_TIMEOUT_S
+        answer = b""
+        while b"ack" not in answer:
+            if self.proc.poll() is not None:
+                return f"perf c2c exited with {self.proc.returncode}, see {self.log}"
+            if time.monotonic() > deadline:
+                return f"perf c2c did not answer to {command}, see {self.log}"
+            if select.select([self.ack_fd], [], [], 0.2)[0]:
+                answer += os.read(self.ack_fd, 64)
+        return None
+
+    def prepare(self) -> None:
+        for path in (self.ctl, self.ack):
+            os.mkfifo(path)
+        # Read and write: opening a FIFO does not block this way.
+        self.ctl_fd = os.open(self.ctl, os.O_RDWR)
+        self.ack_fd = os.open(self.ack, os.O_RDWR | os.O_NONBLOCK)
+        self.launch()
+        problem = self.control("ping")  # perf is ready: QEMU can start
+        if problem:
+            die(problem)
+
+    def progress(self) -> Dict[str, object]:
+        n = count_checkpoints(self.run_dir, self.stats.not_before)
+        return {"checkpoints": n, **self.stats.fields()}
+
+    def on_warm_start(self, now: float) -> None:
+        self.warm = True
+
+    def poll(self, now: float) -> Optional[str]:
+        reason = super().poll(now)
+        if reason is not None:
+            return reason
+        n = count_checkpoints(self.run_dir, self.stats.not_before)
+        if not self.enabled:
+            due = n >= self.first if self.first > 0 else self.warm
+            if not due:
+                return None
+            reason = self.control("enable")
+            if reason is None:
+                self.enabled = True
+                self.info.event("perf_c2c_enable", **self.progress())
+            return reason
+        if self.last is None or n < self.last:
+            return None
+        self.finished = True
+        self.stop()
+        return self.problem()
+
+    def stop(self) -> None:
+        if self.enabled and not self.stopped:
+            # Before perf is stopped: it can take a while to end, after the last sample.
+            self.info.event("perf_c2c_end", **self.progress())
+        super().stop()
+        for fd in (self.ctl_fd, self.ack_fd):
+            if fd is not None:
+                os.close(fd)
+        self.ctl_fd = self.ack_fd = None
+        for path in (self.ctl, self.ack):
+            if os.path.exists(path):
+                os.remove(path)
+
+    def has_data(self) -> bool:
+        return os.path.isfile(self.data) and os.path.getsize(self.data) > 0
+
+    def problem(self) -> Optional[str]:
+        if self.proc is None:
+            return "perf c2c record was not started"
+        if not self.enabled:
+            return "perf c2c sampled nothing: the warming start or the first checkpoint was not seen"
+        if self.proc.returncode not in C2C_OK_RC or not self.has_data():
+            return f"perf c2c record failed with {self.proc.returncode}, see {self.log}"
+        if self.last is not None and not self.finished:
+            return f"./qflex fw ended before checkpoint {self.last}"
+        return self.rejected
+
+    def read_totals(self) -> Dict[str, int]:
+        """The 'name : count' lines at the start of the report."""
+        totals: Dict[str, int] = {}
+        with open(self.report, errors="replace") as f:
+            for line in f:
+                name, sep, value = line.partition(":")
+                if sep and value.strip().isdigit():
+                    totals.setdefault(name.strip(), int(value))
+        return totals
+
+    def summarize(self) -> None:
+        if not self.enabled or not self.has_data():
+            say("no c2c samples to report")
+            return
+        # No source lines: addr2line on the debug info of QEMU and WormCache takes too long.
+        cmd = ["perf", "c2c", "report", "-i", self.data]
+        cmd += ["--stdio", "--full-symbols", "--no-source"]
+        say(f"writing the perf c2c report: {shlex.join(cmd)}")
+        with open(self.report, "w") as out, open(self.report_err, "w") as err:
+            rc = subprocess.run(
+                cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=err
+            ).returncode
+        if rc != 0:
+            say(f"WARNING: perf c2c report exited with {rc}, see {self.report_err}")
+        totals = self.read_totals()
+        for name in ("Total records", "Load Local HITM", "Load Remote HITM"):
+            if name in totals:
+                say(f"  {name}: {totals[name]}")
+        records = totals.get("Total records", 0)
+        accepted = records - totals.get("No Page Map Rejects", 0)
+        if rc == 0 and accepted <= C2C_MIN_ACCEPTED * records:
+            self.rejected = (
+                f"perf c2c accepted only {accepted} of {records} samples: it does not know the memory map of QEMU, "
+                f"see {self.report}"
+            )
+        say(f"c2c report in {self.report}")
 
 
 def cpu_number(cpu: str) -> int:
@@ -797,10 +1079,35 @@ def launch_fw(
         )
 
 
-def stop_qemu(container: str) -> None:
-    """Killing the docker exec client does not stop the process in the container: stop QEMU there."""
-    say(f"stopping QEMU in {container}")
-    run(["docker", "exec", container, "pkill", "-TERM", "-x", QEMU_COMM], timeout=60)
+def container_pid(pid: int) -> Optional[int]:
+    """Pid in its container of a process of the host (the last field of NSpid)."""
+    try:
+        with open(f"/proc/{pid}/status") as f:
+            for line in f:
+                if line.startswith("NSpid:"):
+                    return int(line.split()[-1])
+    except OSError:
+        pass
+    return None
+
+
+def stop_qemu(container: str, exp_path: str) -> None:
+    """
+    Killing the docker exec client does not stop the process in the container: stop QEMU there. Only the QEMU of
+    this experiment: the container may be running others.
+    """
+    host_pid = find_qemu(exp_path)
+    pid = container_pid(host_pid) if host_pid is not None else None
+    if pid is None:
+        say(f"no QEMU of {exp_path} to stop")
+        return
+    say(f"stopping QEMU (pid {pid}) in {container}")
+    kill = f"grep -qa {QEMU_BINARY} /proc/{pid}/cmdline && kill -TERM {pid}"
+    r = run(["docker", "exec", container, "sh", "-c", kill], timeout=60)
+    if r.returncode != 0:
+        say(
+            f"WARNING: could not stop QEMU (pid {pid}) in {container}: {r.stdout.strip()}"
+        )
 
 
 def wait_for_qemu(exp_path: str, fw: subprocess.Popen) -> int:
@@ -819,11 +1126,15 @@ def wait_for_qemu(exp_path: str, fw: subprocess.Popen) -> int:
 
 
 def monitor(
-    fw: subprocess.Popen, profiler: StatProfiler, stats: Statistics, info: RunInfo
+    fw: subprocess.Popen,
+    profiler: Profiler,
+    stats: Statistics,
+    info: RunInfo,
 ) -> Optional[str]:
     """
-    Runs until fw exits. Returns early, with the reason, if perf stat exits on its own: the caller stops QEMU,
-    which would otherwise run for hours with nothing measured.
+    Runs until fw exits. Returns early, with the reason, if perf exits on its own: the caller stops QEMU, which
+    would otherwise run for hours with nothing measured. Also returns early, with None, if the profiler has
+    finished.
     """
     warm = False
     while fw.poll() is None:
@@ -835,10 +1146,9 @@ def monitor(
                 warm = True
                 info.event("warm_start", first_warm_stats_ts=first[0], **stats.fields())
                 profiler.on_warm_start(now)
-        if not profiler.alive():
-            rc = profiler.proc.returncode if profiler.proc is not None else None
-            info.event("stopped", reason="perf_stat_exited", rc=rc)
-            return f"perf stat exited with {rc}, see {profiler.err}"
+        reason = profiler.poll(now)
+        if reason is not None or profiler.finished:
+            return reason
     if not warm:
         say("WARNING: the warming start was never seen in run/statistics.csv")
     return None
@@ -859,10 +1169,9 @@ def handle_arguments() -> argparse.Namespace:
         "args_file",
         help="args file of ./qflex fw, e.g. /home/cs471-hmp/work/args/ws-4c/ws-4c-parallel.args",
     )
-    # Only stat for now: --mode stat is still accepted, and the output folders and run_info.txt keep "stat".
     ap.add_argument(
         "--mode",
-        choices=("stat",),
+        choices=("stat", "c2c"),
         default="stat",
         help="profiling mode (default %(default)s)",
     )
@@ -875,12 +1184,29 @@ def handle_arguments() -> argparse.Namespace:
         "--interval-ms",
         type=int,
         default=DEFAULT_INTERVAL_MS,
-        help="perf stat -I interval (default %(default)s, the period of statistics.csv)",
+        help="stat: perf stat -I interval (default %(default)s, the period of statistics.csv)",
     )
     ap.add_argument(
         "--events",
         default=DEFAULT_EVENTS,
-        help="perf stat -e list (default %(default)s)",
+        help="stat: perf stat -e list (default %(default)s)",
+    )
+    ap.add_argument(
+        "--c2c-from-checkpoint",
+        type=int,
+        default=0,
+        help="c2c: checkpoint that starts the recording, 0 = the warming start (default %(default)s)",
+    )
+    ap.add_argument(
+        "--c2c-to-checkpoint",
+        type=int,
+        help="c2c: checkpoint that ends the recording and the run (default: the end of fw)",
+    )
+    ap.add_argument(
+        "--c2c-freq",
+        type=int,
+        default=DEFAULT_C2C_FREQ,
+        help="c2c: samples per second, per core and event (default %(default)s)",
     )
     ap.add_argument(
         "--out-root", help="output root folder (default <working folder>/perf_runs)"
@@ -896,6 +1222,15 @@ def handle_arguments() -> argparse.Namespace:
         ap.error("--interval-ms must be at least 100")
     if args.sample_size is not None and args.sample_size < 1:
         ap.error("--sample-size must be >= 1")
+    if args.c2c_from_checkpoint < 0:
+        ap.error("--c2c-from-checkpoint must be >= 0")
+    if (
+        args.c2c_to_checkpoint is not None
+        and args.c2c_to_checkpoint <= args.c2c_from_checkpoint
+    ):
+        ap.error("--c2c-to-checkpoint must be greater than --c2c-from-checkpoint")
+    if args.c2c_freq < 1:
+        ap.error("--c2c-freq must be >= 1")
     return args
 
 
@@ -910,6 +1245,12 @@ def main() -> int:
     say(
         f"experiment {exp.path}: {n_vcpus} vCPUs on host cores {cores}, {exp.sample_size} samples, mode {args.mode}"
     )
+    if args.mode == "c2c":
+        last = args.c2c_to_checkpoint or args.c2c_from_checkpoint
+        if last >= exp.sample_size:
+            die(
+                f"checkpoint {last} must be lower than the sample size ({exp.sample_size})"
+            )
 
     out_root = args.out_root or os.path.join(exp.work, "perf_runs")
     out = os.path.join(
@@ -921,7 +1262,14 @@ def main() -> int:
         die(f"cannot create {out}: {e}")
     LOG_FILE = os.path.join(out, "run_fw_perf.log")
     info = RunInfo(os.path.join(out, "run_info.txt"))
-    events = args.events
+    if args.mode == "stat":
+        mode_info = [("events", args.events), ("interval_ms", args.interval_ms)]
+    else:
+        mode_info = [
+            ("c2c_from_checkpoint", args.c2c_from_checkpoint),
+            ("c2c_to_checkpoint", args.c2c_to_checkpoint or "end"),
+            ("c2c_freq", args.c2c_freq),
+        ]
 
     for key, value in (
         ("mode", args.mode),
@@ -931,8 +1279,7 @@ def main() -> int:
         ("sample_size", exp.sample_size),
         ("host_cores", cores),
         ("n_vcpus", n_vcpus),
-        ("events", events),
-        ("interval_ms", args.interval_ms),
+        *mode_info,
         ("qemu_md5", md5(os.path.join(exp.run, QEMU_BINARY))),
     ):
         info.write(key, value)
@@ -945,7 +1292,23 @@ def main() -> int:
     stats = Statistics(
         os.path.join(exp.run, "statistics.csv"), n_vcpus, not_before=time.time()
     )
-    profiler = StatProfiler(cores, events, args.interval_ms, out, exp.run, info)
+    profiler: Profiler
+    if args.mode == "stat":
+        profiler = StatProfiler(
+            cores, args.events, args.interval_ms, out, exp.run, info
+        )
+    else:
+        profiler = C2cProfiler(
+            cores,
+            args.c2c_from_checkpoint,
+            args.c2c_to_checkpoint,
+            args.c2c_freq,
+            out,
+            exp.run,
+            stats,
+            info,
+        )
+    profiler.check()
 
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, on_signal)
@@ -954,6 +1317,7 @@ def main() -> int:
     stop_reason: Optional[str] = None
     t_start = time.monotonic()
     try:
+        profiler.prepare()
         info.event("fw_launch")
         fw = launch_fw(
             args.container, args.qflex_dir, exp.fw_args, os.path.join(out, "fw.log")
@@ -970,7 +1334,7 @@ def main() -> int:
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, signal.SIG_IGN)
         if fw is not None and fw.poll() is None:
-            stop_qemu(args.container)
+            stop_qemu(args.container, exp.path)
             try:
                 fw.wait(timeout=FW_EXIT_TIMEOUT_S)
             except subprocess.TimeoutExpired:
@@ -984,7 +1348,7 @@ def main() -> int:
 
     wall = time.monotonic() - t_start
     rc = fw.returncode if fw is not None else None
-    checkpoints = len(glob.glob(os.path.join(exp.run, "snapshot_*.bxdb-meta")))
+    checkpoints = count_checkpoints(exp.run)
     info.event(
         "end", fw_rc=rc, wall_s=f"{wall:.0f}", checkpoints=checkpoints, **stats.fields()
     )
@@ -999,9 +1363,17 @@ def main() -> int:
     if stop_reason:
         say(f"ERROR: QEMU stopped early: {stop_reason}")
         return 1
-    if rc != 0:
+    # Finished: QEMU was stopped on purpose, so the return code of fw and the number of checkpoints say nothing.
+    if rc != 0 and not profiler.finished:
         say(f"ERROR: ./qflex fw exited with {rc}, see {out}/fw.log")
         return 1
+    problem = profiler.problem()
+    if problem:
+        say(f"ERROR: {problem}")
+        return 1
+    if profiler.finished:
+        say(f"DONE in {wall / 60:.0f} min: {out}")
+        return 0
     # ./qflex fw exits with 0 even when QEMU fails: check the checkpoints, as run_repeat.sh does.
     if checkpoints != exp.sample_size:
         say(
